@@ -184,7 +184,7 @@
   function applyTeacherIdentity() {
     const t = G.teacher;
     const name = t.name || CFG.userName || 'Guru';
-    const nipText = 'NIP ' + (t.nip || '-');
+    const nipText = 'username ' + (t.nip || '-');
     ['step2-teacher-name', 'header-teacher-name', 'mob-drawer-teacher-name'].forEach(function (id) {
       const el = document.getElementById(id);
       if (el) el.innerText = name;

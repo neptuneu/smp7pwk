@@ -43,7 +43,7 @@ define('PASSWORD_MIN_LENGTH', 8);
 define('DEFAULT_TEACHER_PASSWORD', 'guru12345');
 define('DEFAULT_STUDENT_PASSWORD', 'siswa12345');
 // NIP (= username) guru yang berperan sebagai Kepala Sekolah: boleh MELIHAT seluruh kelas & jurnal
-define('KEPSEK_USERNAME', '198510101 201101 1 001');
+define('KEPSEK_USERNAME', 'Rikrik123');
 
 date_default_timezone_set('Asia/Jakarta');
 
