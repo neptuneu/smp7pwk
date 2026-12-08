@@ -380,8 +380,48 @@
     select.value = values.indexOf(current) !== -1 ? current : 'ALL';
   }
 
+  function normalizeTahunAjaran(raw) {
+    const v = String(raw || '').trim();
+    let m = v.match(/^(\d{4})$/);
+    if (m) return m[1] + '/' + (parseInt(m[1], 10) + 1);
+    m = v.match(/^(\d{4})\s*[\/\-]\s*(\d{2,4})$/);
+    if (m) return m[1] + '/' + (parseInt(m[1], 10) + 1);
+    return v;
+  }
+
+  function populateTahunAjaran(selected) {
+    const input = document.getElementById('set-tahun-ajaran');
+    const list = document.getElementById('list-tahun-ajaran');
+    if (!input) return;
+    if (list) {
+      const thisYear = new Date().getFullYear();
+      let html = '';
+      for (let y = thisYear - 6; y <= thisYear + 30; y++) html += '<option value="' + y + '/' + (y + 1) + '"></option>';
+      list.innerHTML = html;
+    }
+    if (selected) input.value = selected;
+    if (!input.dataset.bound) {
+      input.dataset.bound = '1';
+      input.addEventListener('blur', function () { input.value = normalizeTahunAjaran(input.value); });
+    }
+  }
+
+  function updatePeriodLabels() {
+    const s = state.settings || {};
+    const ta = s.tahun_ajaran || '';
+    const sem = /genap/i.test(s.semester || '') ? 'Genap' : 'Ganjil';
+    if (!ta) return;
+    const set = function (id, text) { const el = document.getElementById(id); if (el) el.innerText = text; };
+    set('topbar-period', 'Tahun Ajaran ' + ta + ' · Semester ' + sem + ' (Kurikulum Merdeka)');
+    set('period-badge-semester', 'Semester ' + sem + ' Aktif');
+    set('overview-period', 'Semester ' + sem + ' T.A ' + ta);
+    set('detail-period-badge', 'Aktif Semester ' + sem);
+  }
+
   function applySettingsForm() {
     const s = state.settings || {};
+    populateTahunAjaran(s.tahun_ajaran);
+    updatePeriodLabels();
     const map = {
       'set-school-name': 'school_name',
       'set-npsn': 'npsn',
@@ -1731,7 +1771,7 @@
         address: t('set-address'),
         headmaster: t('set-headmaster'),
         headmaster_nip: t('set-headmaster-nip'),
-        tahun_ajaran: t('set-tahun-ajaran'),
+        tahun_ajaran: normalizeTahunAjaran(t('set-tahun-ajaran')),
         semester: t('set-semester'),
         deadline_nilai: t('set-deadline')
       });
@@ -1739,6 +1779,26 @@
       showToast('Pengaturan Disimpan', result.message);
     } catch (err) {
       alert('Gagal menyimpan pengaturan: ' + err.message);
+    }
+  }
+
+  async function handleChangePassword(event) {
+    event.preventDefault();
+    const v = function (id) { const el = document.getElementById(id); return el ? el.value : ''; };
+    if (v('pw-new') !== v('pw-confirm')) {
+      alert('Konfirmasi password baru tidak sama.');
+      return;
+    }
+    try {
+      const result = await api('change_my_password', {
+        current_password: v('pw-current'),
+        new_password: v('pw-new'),
+        confirm_password: v('pw-confirm')
+      });
+      ['pw-current', 'pw-new', 'pw-confirm'].forEach(function (id) { const el = document.getElementById(id); if (el) el.value = ''; });
+      showToast('Password Diganti', result.message);
+    } catch (err) {
+      alert('Gagal mengganti password: ' + err.message);
     }
   }
 
@@ -1901,7 +1961,8 @@
     openDetailArsipModal: openDetailArsipModal,
     closeDetailArsipModal: closeDetailArsipModal,
 
-    handleSaveSettings: handleSaveSettings
+    handleSaveSettings: handleSaveSettings,
+    handleChangePassword: handleChangePassword
   });
 
   /* ============================================================

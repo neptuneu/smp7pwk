@@ -59,7 +59,7 @@ $rombel_id = (int) $rombel['id'];
 // ──────────────────────────────────────────────
 // 3. CEK HAK AKSES — WAJIB WALI KELAS (ATAU KEPALA SEKOLAH)
 // ──────────────────────────────────────────────
-$isKepsek = defined('KEPSEK_USERNAME') && (($user['username'] ?? '') === KEPSEK_USERNAME);
+$isKepsek = defined('KEPSEK_USERNAME') && strcasecmp((string) ($user['username'] ?? ''), KEPSEK_USERNAME) === 0;
 $hak = function_exists('tentukan_hak_akses_kelas')
     ? tentukan_hak_akses_kelas($conn, $user_id, $rombel_id)
     : 'guru_mapel';

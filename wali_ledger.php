@@ -279,7 +279,8 @@ function ledger_nama_guru(mysqli $db, array $reference): ?string
  */
 function tentukan_hak_akses_kelas(mysqli $db, ?int $user_id, ?int $rombel_id): string
 {
-    if (isset($_SESSION['user_username']) && defined('KEPSEK_USERNAME') && $_SESSION['user_username'] === KEPSEK_USERNAME) {
+    $sessionUsername = (string) ($_SESSION['user']['username'] ?? $_SESSION['user_username'] ?? '');
+    if ($sessionUsername !== '' && defined('KEPSEK_USERNAME') && strcasecmp($sessionUsername, KEPSEK_USERNAME) === 0) {
         return 'wali_kelas';
     }
     if ($user_id === null || $user_id <= 0 || $rombel_id === null || $rombel_id <= 0) {

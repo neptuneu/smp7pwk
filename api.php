@@ -75,12 +75,57 @@ function assert_role(array $user, array $roles): void
 
 function ok(string $message = 'Berhasil.', array $data = []): never
 {
+    if (ob_get_level() > 0) {
+        @ob_clean();
+    }
     json_response(['success' => true, 'message' => $message, 'data' => $data]);
 }
 
 function fail(string $message, int $status = 400): never
 {
+    if (ob_get_level() > 0) {
+        @ob_clean();
+    }
     json_response(['success' => false, 'message' => $message], $status);
+}
+
+/**
+ * Periode akademik aktif: baca dari tabel pengaturan (hasil simpan di Panel Admin).
+ * Bila belum ada / format salah, pakai konstanta bawaan config.php.
+ */
+function periode_cache(): array
+{
+    static $cache = null;
+    if ($cache !== null) {
+        return $cache;
+    }
+    $cache = [];
+    global $koneksi;
+    try {
+        if (isset($koneksi) && $koneksi instanceof mysqli) {
+            foreach (db_select($koneksi, "SELECT kunci, nilai FROM pengaturan WHERE kunci IN ('tahun_ajaran','semester')") as $r) {
+                $cache[(string) $r['kunci']] = trim((string) $r['nilai']);
+            }
+        }
+    } catch (Throwable $e) {
+        $cache = [];
+    }
+    return $cache;
+}
+
+function periode_tahun_ajaran(): string
+{
+    $v = periode_cache()['tahun_ajaran'] ?? '';
+    return preg_match('#^\d{4}/\d{4}$#', $v) ? $v : (string) TAHUN_AJARAN;
+}
+
+function periode_semester(): string
+{
+    $v = periode_cache()['semester'] ?? '';
+    if ($v === '') {
+        $v = (string) SEMESTER_AKTIF;
+    }
+    return stripos($v, 'genap') !== false ? 'Genap' : 'Ganjil';
 }
 
 function normalize_mapel_key(string $value): string
@@ -151,7 +196,6 @@ function resolve_mapel_id(mysqli $db, string $raw): ?int
         }
     }
 
-    // Pencocokan kata kunci longgar (mis. "IPA/Matematika" sudah dipecah pemanggil).
     $like = '%' . $raw . '%';
     $row = db_select_one($db, 'SELECT id FROM mata_pelajaran WHERE nama LIKE ? LIMIT 1', 's', [$like]);
     return $row ? (int) $row['id'] : null;
@@ -249,101 +293,132 @@ function current_guru(mysqli $db, array $user): array
 
 function is_kepsek(array $user): bool
 {
-    return ($user['username'] ?? '') === KEPSEK_USERNAME;
+    return strcasecmp((string) ($user['username'] ?? ''), KEPSEK_USERNAME) === 0;
+}
+
+/**
+ * Memasangkan daftar mapel dan kelas per segmen "/" bila jumlah segmen cocok (> 1).
+ *
+ * @return array<int,array{0:string,1:array<int,string>}>|null
+ */
+function pair_mapel_kelas(string $mapelStr, string $kelasStr): ?array
+{
+    $splitNonEmpty = static function (string $str, string $pattern): array {
+        $parts = preg_split($pattern, $str);
+        if (!is_array($parts)) {
+            return [];
+        }
+        return array_values(array_filter(
+            array_map('trim', $parts),
+            static fn(string $s): bool => $s !== ''
+        ));
+    };
+
+    $mapelParts = $splitNonEmpty($mapelStr, '/\s*\/\s*/');
+    if (count($mapelParts) <= 1) {
+        $mapelParts = $splitNonEmpty($mapelStr, '/\s*,\s*/');
+    }
+    if (count($mapelParts) <= 1) {
+        return null;
+    }
+
+    $kelasParts = $splitNonEmpty($kelasStr, '/\s*\/\s*/');
+    if (count($kelasParts) !== count($mapelParts)) {
+        $kelasParts = $splitNonEmpty($kelasStr, '/\s*;\s*/');
+    }
+    if (count($kelasParts) !== count($mapelParts)) {
+        return null;
+    }
+
+    $pairs = [];
+    for ($i = 0; $i < count($mapelParts); $i++) {
+        $codes = parse_class_codes($kelasParts[$i]);
+        if (empty($codes)) {
+            $one = extract_class_code($kelasParts[$i]);
+            if ($one !== null) {
+                $codes = [$one];
+            }
+        }
+        $pairs[] = [$mapelParts[$i], $codes];
+    }
+    return $pairs;
 }
 
 /**
  * Sinkronisasi penugasan guru (pengampu + wali kelas) dari data admin.
  */
-function sync_teacher_assignments(mysqli $db, array $guru, string $mapelStr, string $kelasStr, string $waliStr): void
+function sync_teacher_assignments(mysqli $db, array $guru, string $mapelStr, string $kelasStr, string $waliStr, bool $syncWali = true): void
 {
     $guruId = (int) $guru['id'];
-    $tahun = TAHUN_AJARAN;
-    $semester = SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil';
+    $tahun = periode_tahun_ajaran();
+    $semester = periode_semester();
 
-    // Hapus penugasan lama pada tahun ajaran & semester aktif, lalu buat ulang.
-    db_execute(
-        $db,
-        'DELETE FROM pengampu WHERE guru_id = ? AND tahun_ajaran = ? AND semester = ?',
-        'iss',
-        [$guruId, $tahun, $semester]
-    );
+    $desired = [];
+    $addPair = function (?int $mid, array $codes) use ($db, &$desired): void {
+        if (!$mid) {
+            return;
+        }
+        foreach ($codes as $code) {
+            $rombel = get_rombel($db, $code);
+            if ($rombel) {
+                $desired[$mid . '|' . (int) $rombel['id']] = [$mid, (int) $rombel['id']];
+            }
+        }
+    };
 
-    // Cek apakah pembagian mapel dan kelas menggunakan pemetaan per segmen '/'
-    $mapelParts = array_values(array_filter(array_map('trim', explode('/', $mapelStr)), fn($s) => $s !== ''));
-    $kelasParts = array_values(array_filter(array_map('trim', explode('/', $kelasStr)), fn($s) => $s !== ''));
-
-    if (count($mapelParts) > 1 && count($mapelParts) === count($kelasParts)) {
-        for ($i = 0; $i < count($mapelParts); $i++) {
-            $mid = resolve_mapel_id($db, $mapelParts[$i]);
-            if (!$mid) {
-                continue;
-            }
-            $classCodes = parse_class_codes($kelasParts[$i]);
-            if (empty($classCodes)) {
-                $singleCode = extract_class_code($kelasParts[$i]);
-                if ($singleCode !== null) {
-                    $classCodes = [$singleCode];
-                }
-            }
-            foreach ($classCodes as $code) {
-                $rombel = get_rombel($db, $code);
-                if (!$rombel) {
-                    continue;
-                }
-                try {
-                    db_insert(
-                        $db,
-                        'INSERT INTO pengampu (guru_id, mapel_id, rombel_id, tahun_ajaran, semester) VALUES (?, ?, ?, ?, ?)',
-                        'iiiss',
-                        [$guruId, $mid, (int) $rombel['id'], $tahun, $semester]
-                    );
-                } catch (mysqli_sql_exception $e) {
-                    if ($e->getCode() !== 1062) {
-                        throw $e;
-                    }
-                }
-            }
+    $pairs = pair_mapel_kelas($mapelStr, $kelasStr);
+    if ($pairs !== null) {
+        foreach ($pairs as [$mapelName, $codes]) {
+            $addPair(resolve_mapel_id($db, $mapelName), $codes);
         }
     } else {
-        $mapelIds = [];
+        $codes = parse_class_codes($kelasStr);
+        if (empty($codes)) {
+            $one = extract_class_code($kelasStr);
+            if ($one !== null) {
+                $codes = [$one];
+            }
+        }
         foreach (preg_split('/[\/,]+/', $mapelStr) as $part) {
-            $id = resolve_mapel_id($db, $part);
-            if ($id) {
-                $mapelIds[$id] = true;
-            }
+            $addPair(resolve_mapel_id($db, $part), $codes);
         }
-        $classCodes = parse_class_codes($kelasStr);
-        if (empty($classCodes)) {
-            $singleCode = extract_class_code($kelasStr);
-            if ($singleCode !== null) {
-                $classCodes = [$singleCode];
+    }
+
+    if (!empty($desired) || $syncWali) {
+        $existing = db_select(
+            $db,
+            'SELECT id, mapel_id, rombel_id FROM pengampu WHERE guru_id = ? AND tahun_ajaran = ? AND semester = ?',
+            'iss',
+            [$guruId, $tahun, $semester]
+        );
+        foreach ($existing as $row) {
+            $key = (int) $row['mapel_id'] . '|' . (int) $row['rombel_id'];
+            if (isset($desired[$key])) {
+                unset($desired[$key]);
+                continue;
             }
+            db_execute($db, 'DELETE FROM pengampu WHERE id = ?', 'i', [(int) $row['id']]);
         }
-        foreach (array_keys($mapelIds) as $mapelId) {
-            foreach ($classCodes as $code) {
-                $rombel = get_rombel($db, $code);
-                if (!$rombel) {
-                    continue;
-                }
-                try {
-                    db_insert(
-                        $db,
-                        'INSERT INTO pengampu (guru_id, mapel_id, rombel_id, tahun_ajaran, semester) VALUES (?, ?, ?, ?, ?)',
-                        'iiiss',
-                        [$guruId, $mapelId, (int) $rombel['id'], $tahun, $semester]
-                    );
-                } catch (mysqli_sql_exception $e) {
-                    if ($e->getCode() !== 1062) {
-                        throw $e;
-                    }
+        foreach ($desired as [$mid, $rid]) {
+            try {
+                db_insert(
+                    $db,
+                    'INSERT INTO pengampu (guru_id, mapel_id, rombel_id, tahun_ajaran, semester) VALUES (?, ?, ?, ?, ?)',
+                    'iiiss',
+                    [$guruId, $mid, $rid, $tahun, $semester]
+                );
+            } catch (mysqli_sql_exception $e) {
+                if ($e->getCode() !== 1062) {
+                    throw $e;
                 }
             }
         }
     }
 
-    // Wali kelas: hanya dari teks "Wali Kelas ..." — JANGAN memakai string kelas,
-    // karena string kelas hanya menunjukkan kelas yang diampu, bukan wali kelas.
+    if (!$syncWali) {
+        return;
+    }
+
     db_execute($db, 'UPDATE rombel SET wali_guru_id = NULL WHERE wali_guru_id = ?', 'i', [$guruId]);
     $waliCode = extract_class_code($waliStr);
     if ($waliCode !== null) {
@@ -380,7 +455,7 @@ function fetch_teachers(mysqli $db): array
          WHERE p.tahun_ajaran = ? AND p.semester = ?
          ORDER BY r.tingkat, r.nama",
         'ss',
-        [TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+        [periode_tahun_ajaran(), periode_semester()]
     );
     $byGuru = [];
     foreach ($pengampu as $p) {
@@ -583,8 +658,8 @@ function fetch_pending_users(mysqli $db): array
 
 function fetch_monitoring(mysqli $db): array
 {
-    $tahun = TAHUN_AJARAN;
-    $semester = SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil';
+    $tahun = periode_tahun_ajaran();
+    $semester = periode_semester();
     $rows = db_select(
         $db,
         "SELECT p.id, p.guru_id, p.mapel_id, p.rombel_id,
@@ -681,9 +756,6 @@ function fetch_archive_teachers(mysqli $db): array
 
 /**
  * Sinkronkan arsip_siswa dengan status data_siswa.
- * - Status Lulus / Mutasi / Mengundurkan Diri → berkas arsip dibuat atau diperbarui.
- * - Status kembali ke Aktif (dari non-Aktif)   → berkas arsip siswa itu dihapus.
- * Data siswa, nilai, dan presensi tidak dihapus. Panggil di dalam transaksi pemanggil.
  */
 function sync_arsip_siswa(mysqli $db, int $siswaId, ?string $oldStatus = null): void
 {
@@ -848,11 +920,11 @@ function materi_is_pengampu(mysqli $db, int $guruId, int $mapelId, int $rombelId
         $db,
         'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
         'iiiss',
-        [$guruId, $mapelId, $rombelId, TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+        [$guruId, $mapelId, $rombelId, periode_tahun_ajaran(), periode_semester()]
     );
 }
 
-function materi_format(array $r, int $viewerGuruId): array
+function materi_format(array $r, int $viewerGuruId, bool $isKepsek = false): array
 {
     $nama = (string) ($r['nama_file'] ?? '');
     return [
@@ -867,7 +939,7 @@ function materi_format(array $r, int $viewerGuruId): array
         'status'    => (string) $r['status'],
         'downloads' => (int) ($r['jumlah_unduh'] ?? 0),
         'date'      => tgl_pendek((string) $r['created_at']),
-        'mine'      => $viewerGuruId > 0 && (int) ($r['guru_id'] ?? 0) === $viewerGuruId,
+        'mine'      => $isKepsek || ($viewerGuruId > 0 && (int) ($r['guru_id'] ?? 0) === $viewerGuruId),
         'url'       => 'download_materi.php?id=' . (int) $r['id'],
     ];
 }
@@ -911,8 +983,7 @@ try {
             if ($targetId <= 0) fail('ID pengguna tidak valid.');
             $targetUser = db_select_one($koneksi, 'SELECT id, username, role FROM users WHERE id = ?', 'i', [$targetId]);
             if (!$targetUser) fail('Pengguna tidak ditemukan.');
-            
-            // Aktifkan akun
+
             db_execute($koneksi, 'UPDATE users SET is_active = 1 WHERE id = ?', 'i', [$targetId]);
             if ($targetUser['role'] === 'guru') {
                 db_execute($koneksi, "UPDATE data_guru SET status = 'Aktif' WHERE user_id = ?", 'i', [$targetId]);
@@ -932,7 +1003,6 @@ try {
             $targetUser = db_select_one($koneksi, 'SELECT id, username, role FROM users WHERE id = ?', 'i', [$targetId]);
             if (!$targetUser) fail('Pengguna tidak ditemukan.');
 
-            // Hapus profil dan akun
             if ($targetUser['role'] === 'guru') {
                 db_execute($koneksi, 'DELETE FROM data_guru WHERE user_id = ?', 'i', [$targetId]);
             } elseif ($targetUser['role'] === 'siswa') {
@@ -985,7 +1055,6 @@ try {
                 );
                 $guruId = $id;
 
-                // Perbarui kata sandi akun bila diisi.
                 if (!empty($existing['user_id'])) {
                     if ($password !== '') {
                         db_execute($koneksi, 'UPDATE users SET password_hash = ? WHERE id = ?', 'si', [password_hash($password, PASSWORD_DEFAULT), (int) $existing['user_id']]);
@@ -1125,17 +1194,17 @@ try {
 
             $oldRow = $id > 0 ? db_select_one($koneksi, 'SELECT status, nisn FROM data_siswa WHERE id = ?', 'i', [$id]) : null;
             $oldStatus = $oldRow['status'] ?? null;
-            // Form tidak lagi mengirim NISN: pertahankan NISN yang sudah tersimpan.
             if (!array_key_exists('nisn', $_POST) && $oldRow) {
                 $nisn = (string) ($oldRow['nisn'] ?? '');
             }
+
             $koneksi->begin_transaction();
             if ($id > 0) {
                 if ($nis !== '') {
                     db_execute(
                         $koneksi,
                         'UPDATE data_siswa SET nis = ?, nisn = ?, nama_siswa = ?, rombel_id = ?, gender = ?, orang_tua = ?, telepon = ?, status = ? WHERE id = ?',
-                        'ssssissssi',
+                        'sssissssi',
                         [$nis, $nisn !== '' ? $nisn : null, $name, $rombelId, $gender, $parent, $phone, $status, $id]
                     );
                 } else {
@@ -1384,38 +1453,72 @@ try {
             $rombel = get_rombel($koneksi, $rombelName);
             if (!$rombel) fail('Rombel tidak ditemukan.');
             $rid = (int) $rombel['id'];
+            $tahun = periode_tahun_ajaran();
+            $semester = periode_semester();
+
+            $totalRow = db_select_one(
+                $koneksi,
+                "SELECT COUNT(*) AS c FROM data_siswa WHERE rombel_id = ? AND status = 'Aktif'",
+                'i',
+                [$rid]
+            );
+            $totalStudents = max(1, (int) ($totalRow['c'] ?? 0));
 
             $mapelStats = db_select(
                 $koneksi,
-                "SELECT m.id, m.nama, m.kkm, MAX(g.nama_guru) AS lead,
-                        COUNT(DISTINCT n.jenis_penilaian) AS col_count,
-                        ROUND(AVG(n.nilai), 1) AS avg_score,
-                        (SELECT COUNT(*) FROM data_siswa s2 WHERE s2.rombel_id = ? AND s2.status = 'Aktif') AS total_students,
-                        (SELECT COUNT(*) FROM data_siswa s4
-                          WHERE s4.rombel_id = ? AND s4.status = 'Aktif'
-                            AND (SELECT AVG(n2.nilai) FROM nilai_siswa n2
-                                  WHERE n2.siswa_id = s4.id AND n2.mapel_id = m.id) >= m.kkm) AS passed
+                "SELECT m.id, m.nama, m.kkm,
+                        MAX(p.id) AS pengampu_id,
+                        MAX(p.guru_id) AS guru_id,
+                        COALESCE(MAX(g_pengampu.nama_guru), MAX(g_koord.nama_guru)) AS lead,
+                        CASE WHEN MAX(p.id) IS NULL THEN 0 ELSE (
+                            SELECT COUNT(DISTINCT n.jenis_penilaian)
+                            FROM nilai_siswa n
+                            JOIN data_siswa s ON s.id = n.siswa_id
+                            WHERE s.rombel_id = ? AND s.status = 'Aktif' AND n.mapel_id = m.id
+                        ) END AS col_count,
+                        CASE WHEN MAX(p.id) IS NULL THEN NULL ELSE (
+                            SELECT ROUND(AVG(n.nilai), 1)
+                            FROM nilai_siswa n
+                            JOIN data_siswa s ON s.id = n.siswa_id
+                            WHERE s.rombel_id = ? AND s.status = 'Aktif' AND n.mapel_id = m.id
+                        ) END AS avg_score,
+                        CASE WHEN MAX(p.id) IS NULL THEN 0 ELSE (
+                            SELECT COUNT(*)
+                            FROM data_siswa s4
+                            WHERE s4.rombel_id = ? AND s4.status = 'Aktif'
+                              AND (SELECT AVG(n2.nilai)
+                                   FROM nilai_siswa n2
+                                   WHERE n2.siswa_id = s4.id AND n2.mapel_id = m.id) >= m.kkm
+                        ) END AS passed
                  FROM mata_pelajaran m
-                 LEFT JOIN data_guru g ON g.id = m.koordinator_guru_id
-                 LEFT JOIN nilai_siswa n ON n.mapel_id = m.id
-                 LEFT JOIN data_siswa s ON s.id = n.siswa_id AND s.rombel_id = ?
-                 GROUP BY m.id
+                 LEFT JOIN pengampu p
+                        ON p.mapel_id = m.id
+                       AND p.rombel_id = ?
+                       AND p.tahun_ajaran = ?
+                       AND p.semester = ?
+                 LEFT JOIN data_guru g_pengampu ON g_pengampu.id = p.guru_id
+                 LEFT JOIN data_guru g_koord ON g_koord.id = m.koordinator_guru_id
+                 GROUP BY m.id, m.nama, m.kkm, m.kode
                  ORDER BY m.kode",
-                'iii',
-                [$rid, $rid, $rid]
+                'iiiiss',
+                [$rid, $rid, $rid, $rid, $tahun, $semester]
             );
+
             $mapelOut = [];
             foreach ($mapelStats as $m) {
-                $total = max(1, (int) $m['total_students']);
+                $cols = (int) $m['col_count'];
+                $avg = $m['avg_score'];
                 $mapelOut[] = [
                     'id'          => (int) $m['id'],
+                    'pengampuId'  => $m['pengampu_id'] ? (int) $m['pengampu_id'] : null,
+                    'guruId'      => $m['guru_id'] ? (int) $m['guru_id'] : null,
                     'name'        => $m['nama'],
                     'lead'        => $m['lead'] ?: 'Belum Ditugaskan',
                     'kkm'         => (int) $m['kkm'],
-                    'columns'     => (int) $m['col_count'],
-                    'avg'         => $m['avg_score'] !== null ? (float) $m['avg_score'] : '-',
-                    'passPct'     => $m['avg_score'] !== null ? (int) round(((int) $m['passed'] / $total) * 100) : 0,
-                    'status'      => (int) $m['col_count'] >= 3 ? 'Lengkap' : ((int) $m['col_count'] > 0 ? 'Aktif Mengisi' : 'Belum Input'),
+                    'columns'     => $cols,
+                    'avg'         => $avg !== null ? (float) $avg : '-',
+                    'passPct'     => $avg !== null ? (int) round(((int) $m['passed'] / $totalStudents) * 100) : 0,
+                    'status'      => $cols >= 3 ? 'Lengkap' : ($cols > 0 ? 'Aktif Mengisi' : 'Belum Input'),
                 ];
             }
 
@@ -1446,11 +1549,18 @@ try {
                 ];
             }
 
+            $waliRow = db_select_one(
+                $koneksi,
+                'SELECT g.nama_guru AS wali FROM rombel r LEFT JOIN data_guru g ON g.id = r.wali_guru_id WHERE r.id = ?',
+                'i',
+                [$rid]
+            );
+
             ok('Detail rombel dimuat.', [
                 'rombel'    => [
                     'id'    => $rid,
                     'name'  => $rombel['nama'],
-                    'wali'  => db_select_one($koneksi, 'SELECT g.nama_guru AS wali FROM rombel r LEFT JOIN data_guru g ON g.id = r.wali_guru_id WHERE r.id = ?', 'i', [$rid])['wali'] ?? 'Belum Ditentukan',
+                    'wali'  => $waliRow['wali'] ?? 'Belum Ditentukan',
                     'room'  => $rombel['ruang'] ?: '-',
                     'count' => count($studentOut),
                     'max'   => (int) $rombel['kapasitas'],
@@ -1651,6 +1761,15 @@ try {
          * ====================================================== */
         case 'save_settings':
             assert_role($user, ['admin']);
+            if (array_key_exists('tahun_ajaran', $_POST)) {
+                $ta = trim((string) $_POST['tahun_ajaran']);
+                if (!preg_match('#^(\d{4})/(\d{4})$#', $ta, $m) || (int) $m[2] !== (int) $m[1] + 1) {
+                    fail('Format Tahun Ajaran harus seperti 2027/2028 (tahun kedua = tahun pertama + 1).');
+                }
+            }
+            if (array_key_exists('semester', $_POST) && stripos((string) $_POST['semester'], 'ganjil') === false && stripos((string) $_POST['semester'], 'genap') === false) {
+                fail('Semester harus Ganjil atau Genap.');
+            }
             $allowed = ['school_name', 'npsn', 'address', 'headmaster', 'headmaster_nip', 'tahun_ajaran', 'semester', 'deadline_nilai', 'registration_open'];
             foreach ($allowed as $key) {
                 if (array_key_exists($key, $_POST)) {
@@ -1665,6 +1784,27 @@ try {
             }
             ok('Pengaturan sekolah berhasil disimpan.');
 
+        case 'change_my_password':
+            assert_role($user, ['admin']);
+            $cur = (string) ($_POST['current_password'] ?? '');
+            $new = (string) ($_POST['new_password'] ?? '');
+            $conf = (string) ($_POST['confirm_password'] ?? '');
+            if ($cur === '' || $new === '' || $conf === '') {
+                fail('Semua kolom password wajib diisi.');
+            }
+            if ($new !== $conf) {
+                fail('Konfirmasi password baru tidak sama.');
+            }
+            if (strlen($new) < 8) {
+                fail('Password baru minimal 8 karakter.');
+            }
+            $row = db_select_one($koneksi, 'SELECT password_hash FROM users WHERE id = ? AND role = \'admin\'', 'i', [(int) $user['id']]);
+            if (!$row || !password_verify($cur, (string) $row['password_hash'])) {
+                fail('Password saat ini salah.', 403);
+            }
+            db_execute($koneksi, 'UPDATE users SET password_hash = ? WHERE id = ?', 'si', [password_hash($new, PASSWORD_DEFAULT), (int) $user['id']]);
+            ok('Password admin berhasil diganti.');
+
         /* ======================================================
          * GURU — BOOTSTRAP & PORTAL
          * ====================================================== */
@@ -1672,34 +1812,43 @@ try {
             assert_role($user, ['guru']);
             $guru = current_guru($koneksi, $user);
             $gid = (int) $guru['id'];
-            $tahun = TAHUN_AJARAN;
-            $semester = SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil';
+            $tahun = periode_tahun_ajaran();
+            $semester = periode_semester();
+            $kepsek = is_kepsek($user);
 
-            $assignments = db_select(
-                $koneksi,
-                "SELECT p.id, p.mapel_id, p.rombel_id, m.nama AS mapel, m.kkm, r.nama AS rombel, r.tingkat
-                 FROM pengampu p
-                 JOIN mata_pelajaran m ON m.id = p.mapel_id
-                 JOIN rombel r ON r.id = p.rombel_id
-                 WHERE p.guru_id = ? AND p.tahun_ajaran = ? AND p.semester = ?
-                 ORDER BY r.tingkat, r.nama, m.nama",
-                'iss',
-                [$gid, $tahun, $semester]
-            );
+            if (!$kepsek) {
+                $mapelStr = (string) ($guru['mata_pelajaran'] ?? '');
+                $kelasStr = (string) ($guru['kelas'] ?? '');
+                $hasExistingPengampu = (bool) db_select_one(
+                    $koneksi,
+                    'SELECT id FROM pengampu WHERE guru_id = ? AND tahun_ajaran = ? AND semester = ? LIMIT 1',
+                    'iss',
+                    [$gid, $tahun, $semester]
+                );
+                if (pair_mapel_kelas($mapelStr, $kelasStr) !== null || !$hasExistingPengampu) {
+                    sync_teacher_assignments($koneksi, $guru, $mapelStr, $kelasStr, '', false);
+                }
+            }
 
-            if (is_kepsek($user)) {
-                // Kepala Sekolah: pantau semua penugasan di semua kelas
+            if ($kepsek) {
                 $assignments = db_select(
                     $koneksi,
-                    "SELECT MIN(p.id) AS id, p.mapel_id, p.rombel_id, m.nama AS mapel, m.kkm, r.nama AS rombel, r.tingkat
+                    "SELECT 0 AS id, m.id AS mapel_id, r.id AS rombel_id, m.nama AS mapel, m.kkm, r.nama AS rombel, r.tingkat
+                     FROM mata_pelajaran m
+                     CROSS JOIN rombel r
+                     ORDER BY r.tingkat, r.nama, m.kode, m.nama"
+                );
+            } else {
+                $assignments = db_select(
+                    $koneksi,
+                    "SELECT p.id, p.mapel_id, p.rombel_id, m.nama AS mapel, m.kkm, r.nama AS rombel, r.tingkat
                      FROM pengampu p
                      JOIN mata_pelajaran m ON m.id = p.mapel_id
                      JOIN rombel r ON r.id = p.rombel_id
-                     WHERE p.tahun_ajaran = ? AND p.semester = ?
-                     GROUP BY p.mapel_id, p.rombel_id, m.nama, m.kkm, r.nama, r.tingkat
+                     WHERE p.guru_id = ? AND p.tahun_ajaran = ? AND p.semester = ?
                      ORDER BY r.tingkat, r.nama, m.nama",
-                    'ss',
-                    [$tahun, $semester]
+                    'iss',
+                    [$gid, $tahun, $semester]
                 );
             }
             $classes = [];
@@ -1720,27 +1869,40 @@ try {
             }
 
             $allMapel = db_select($koneksi, 'SELECT id, kode, nama, kkm FROM mata_pelajaran ORDER BY kode');
-            $stats = db_select_one(
-                $koneksi,
-                "SELECT
-                    (SELECT COUNT(DISTINCT p.rombel_id) FROM pengampu p WHERE p.guru_id = ?) AS total_kelas,
-                    (SELECT COUNT(*) FROM jurnal_guru j WHERE j.guru_id = ?) AS total_jurnal,
-                    (SELECT COUNT(*) FROM nilai_siswa n WHERE n.guru_id = ?) AS total_nilai,
-                    (SELECT ROUND(AVG(n.nilai), 1) FROM nilai_siswa n WHERE n.guru_id = ?) AS rata_nilai",
-                'iiii',
-                [$gid, $gid, $gid, $gid]
-            );
+            if ($kepsek) {
+                $stats = db_select_one(
+                    $koneksi,
+                    "SELECT
+                        (SELECT COUNT(*) FROM rombel) AS total_kelas,
+                        (SELECT COUNT(*) FROM jurnal_guru) AS total_jurnal,
+                        (SELECT COUNT(*) FROM nilai_siswa) AS total_nilai,
+                        (SELECT ROUND(AVG(nilai), 1) FROM nilai_siswa) AS rata_nilai,
+                        (SELECT COUNT(*) FROM data_siswa WHERE status = 'Aktif') AS total_siswa"
+                );
+            } else {
+                $stats = db_select_one(
+                    $koneksi,
+                    "SELECT
+                        (SELECT COUNT(DISTINCT p.rombel_id) FROM pengampu p WHERE p.guru_id = ?) AS total_kelas,
+                        (SELECT COUNT(*) FROM jurnal_guru j WHERE j.guru_id = ?) AS total_jurnal,
+                        (SELECT COUNT(*) FROM nilai_siswa n WHERE n.guru_id = ?) AS total_nilai,
+                        (SELECT ROUND(AVG(n.nilai), 1) FROM nilai_siswa n WHERE n.guru_id = ?) AS rata_nilai",
+                    'iiii',
+                    [$gid, $gid, $gid, $gid]
+                );
 
-            $stats['total_siswa'] = (int) (db_select_one(
-                $koneksi,
-                "SELECT COUNT(DISTINCT s.id) AS c
-                 FROM data_siswa s
-                 WHERE s.rombel_id IN (SELECT rombel_id FROM pengampu WHERE guru_id = ? UNION SELECT id FROM rombel WHERE wali_guru_id = ?)",
-                'ii',
-                [$gid, $gid]
-            )['c'] ?? 0);
+                $stats['total_siswa'] = (int) (db_select_one(
+                    $koneksi,
+                    "SELECT COUNT(DISTINCT s.id) AS c
+                     FROM data_siswa s
+                     WHERE s.rombel_id IN (SELECT rombel_id FROM pengampu WHERE guru_id = ? UNION SELECT id FROM rombel WHERE wali_guru_id = ?)",
+                    'ii',
+                    [$gid, $gid]
+                )['c'] ?? 0);
+            }
 
             ok('Portal guru dimuat.', [
+                'isKepsek' => $kepsek,
                 'teacher' => [
                     'id'             => $gid,
                     'kode'           => $guru['kode'],
@@ -1748,7 +1910,7 @@ try {
                     'nip'            => $guru['nip'],
                     'mapel'          => $guru['mata_pelajaran'] ?: '',
                     'kelas'          => $guru['kelas'] ?: '',
-                    'wali'           => $waliRombel ? ('Wali Kelas ' . $waliRombel['nama']) : ($guru['wali_kelas'] ?: 'Bukan Wali Kelas'),
+                    'wali'           => $kepsek ? 'Kepala Sekolah' : ($waliRombel ? ('Wali Kelas ' . $waliRombel['nama']) : ($guru['wali_kelas'] ?: 'Bukan Wali Kelas')),
                     'jam_per_minggu' => (int) $guru['jam_per_minggu'],
                     'phone'          => $guru['phone'] ?: '',
                     'username'       => $user['username'],
@@ -1780,7 +1942,7 @@ try {
                 $koneksi,
                 'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
                 'iiiss',
-                [$gid, (int) $mapel['id'], (int) $rombel['id'], TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+                [$gid, (int) $mapel['id'], (int) $rombel['id'], periode_tahun_ajaran(), periode_semester()]
             );
             $isWali = db_select_one($koneksi, 'SELECT id FROM rombel WHERE id = ? AND wali_guru_id = ?', 'ii', [(int) $rombel['id'], $gid]);
             if (!$authorized && !$isWali && !is_kepsek($user)) {
@@ -1909,6 +2071,8 @@ try {
                 'journals'          => $journalOut,
                 'attendanceColumns' => array_values($attColumns),
                 'kkm'               => (int) $mapel['kkm'],
+                'canEdit'           => (bool) $authorized || is_kepsek($user),
+                'isKepsek'          => is_kepsek($user),
                 'rombel'            => ['id' => (int) $rombel['id'], 'name' => $rombel['nama'], 'tingkat' => (int) $rombel['tingkat']],
                 'mapel'             => ['id' => (int) $mapel['id'], 'name' => $mapel['nama'], 'kkm' => (int) $mapel['kkm']],
             ]);
@@ -1930,9 +2094,9 @@ try {
                 $koneksi,
                 'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
                 'iiiss',
-                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], periode_tahun_ajaran(), periode_semester()]
             );
-            if (!$authorized) fail('Anda tidak berhak mengubah nilai pada rombel/mapel ini.', 403);
+            if (!$authorized && !is_kepsek($user)) fail('Anda tidak berhak mengubah nilai pada rombel/mapel ini.', 403);
 
             if ($studentIdInput > 0) {
                 $student = db_select_one($koneksi, 'SELECT id FROM data_siswa WHERE id = ? AND rombel_id = ? LIMIT 1', 'ii', [$studentIdInput, (int) $rombel['id']]);
@@ -1972,9 +2136,9 @@ try {
                 $koneksi,
                 'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
                 'iiiss',
-                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], periode_tahun_ajaran(), periode_semester()]
             );
-            if (!$authorized) fail('Anda tidak berhak menghapus kolom nilai ini.', 403);
+            if (!$authorized && !is_kepsek($user)) fail('Anda tidak berhak menghapus kolom nilai ini.', 403);
             db_execute(
                 $koneksi,
                 'DELETE n FROM nilai_siswa n JOIN data_siswa s ON s.id = n.siswa_id WHERE s.rombel_id = ? AND n.mapel_id = ? AND n.jenis_penilaian = ?',
@@ -1994,9 +2158,9 @@ try {
                 $koneksi,
                 'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
                 'iiiss',
-                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], periode_tahun_ajaran(), periode_semester()]
             );
-            if (!$authorized) fail('Anda tidak berhak mengisi jurnal untuk rombel/mapel ini.', 403);
+            if (!$authorized && !is_kepsek($user)) fail('Anda tidak berhak mengisi jurnal untuk rombel/mapel ini.', 403);
 
             $tanggal = inp('tanggal', date('Y-m-d'));
             $hari = inp('hari');
@@ -2013,7 +2177,9 @@ try {
             $alpa = max(0, inp_int('alpa'));
 
             if ($id > 0) {
-                $existing = db_select_one($koneksi, 'SELECT id FROM jurnal_guru WHERE id = ? AND guru_id = ?', 'ii', [$id, (int) $guru['id']]);
+                $existing = is_kepsek($user)
+                    ? db_select_one($koneksi, 'SELECT id FROM jurnal_guru WHERE id = ?', 'i', [$id])
+                    : db_select_one($koneksi, 'SELECT id FROM jurnal_guru WHERE id = ? AND guru_id = ?', 'ii', [$id, (int) $guru['id']]);
                 if (!$existing) fail('Jurnal tidak ditemukan atau bukan milik Anda.', 403);
                 db_execute(
                     $koneksi,
@@ -2035,7 +2201,9 @@ try {
             assert_role($user, ['guru']);
             $guru = current_guru($koneksi, $user);
             $id = inp_int('id');
-            $deleted = db_execute($koneksi, 'DELETE FROM jurnal_guru WHERE id = ? AND guru_id = ?', 'ii', [$id, (int) $guru['id']]);
+            $deleted = is_kepsek($user)
+                ? db_execute($koneksi, 'DELETE FROM jurnal_guru WHERE id = ?', 'i', [$id])
+                : db_execute($koneksi, 'DELETE FROM jurnal_guru WHERE id = ? AND guru_id = ?', 'ii', [$id, (int) $guru['id']]);
             if ($deleted === 0) fail('Jurnal tidak ditemukan atau bukan milik Anda.', 403);
             ok('Jurnal berhasil dihapus.');
 
@@ -2055,9 +2223,9 @@ try {
                 $koneksi,
                 'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
                 'iiiss',
-                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], periode_tahun_ajaran(), periode_semester()]
             );
-            if (!$authorized) fail('Anda tidak berhak mengubah presensi ini.', 403);
+            if (!$authorized && !is_kepsek($user)) fail('Anda tidak berhak mengubah presensi ini.', 403);
             if ($studentIdInput > 0) {
                 $student = db_select_one($koneksi, 'SELECT id FROM data_siswa WHERE id = ? AND rombel_id = ? LIMIT 1', 'ii', [$studentIdInput, (int) $rombel['id']]);
             } else {
@@ -2085,9 +2253,9 @@ try {
                 $koneksi,
                 'SELECT id FROM pengampu WHERE guru_id = ? AND mapel_id = ? AND rombel_id = ? AND tahun_ajaran = ? AND semester = ?',
                 'iiiss',
-                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], TAHUN_AJARAN, SEMESTER_AKTIF === 'Genap' ? 'Genap' : 'Ganjil']
+                [(int) $guru['id'], (int) $mapel['id'], (int) $rombel['id'], periode_tahun_ajaran(), periode_semester()]
             );
-            if (!$authorized) fail('Anda tidak berhak menambah presensi ini.', 403);
+            if (!$authorized && !is_kepsek($user)) fail('Anda tidak berhak menambah presensi ini.', 403);
             $students = db_select($koneksi, "SELECT id FROM data_siswa WHERE rombel_id = ? AND status = 'Aktif'", 'i', [(int) $rombel['id']]);
             $koneksi->begin_transaction();
             foreach ($students as $s) {
@@ -2113,12 +2281,21 @@ try {
             $date = inp('tanggal');
             $pertemuan = inp('pertemuan');
             if (!$rombel || !$mapel || $date === '' || $pertemuan === '') fail('Parameter tidak lengkap.');
-            db_execute(
-                $koneksi,
-                'DELETE FROM presensi WHERE rombel_id = ? AND mapel_id = ? AND tanggal = ? AND pertemuan = ? AND guru_id = ?',
-                'iissi',
-                [(int) $rombel['id'], (int) $mapel['id'], $date, $pertemuan, (int) $guru['id']]
-            );
+            if (is_kepsek($user)) {
+                db_execute(
+                    $koneksi,
+                    'DELETE FROM presensi WHERE rombel_id = ? AND mapel_id = ? AND tanggal = ? AND pertemuan = ?',
+                    'iiss',
+                    [(int) $rombel['id'], (int) $mapel['id'], $date, $pertemuan]
+                );
+            } else {
+                db_execute(
+                    $koneksi,
+                    'DELETE FROM presensi WHERE rombel_id = ? AND mapel_id = ? AND tanggal = ? AND pertemuan = ? AND guru_id = ?',
+                    'iissi',
+                    [(int) $rombel['id'], (int) $mapel['id'], $date, $pertemuan, (int) $guru['id']]
+                );
+            }
             ok('Sesi presensi dihapus.');
 
         case 'get_wali_ledger':
@@ -2129,7 +2306,6 @@ try {
             $isWali = db_select_one($koneksi, 'SELECT id FROM rombel WHERE id = ? AND wali_guru_id = ?', 'ii', [(int) $rombel['id'], (int) $guru['id']]);
             if (!$isWali && !is_kepsek($user)) fail('Menu rekap hanya untuk wali kelas rombel ini.', 403);
 
-            // Mengambil seluruh mata pelajaran dan guru pengampu yang terikat pada rombel_id kelas binaan ini
             $pengampuList = db_select(
                 $koneksi,
                 "SELECT p.mapel_id, m.kode, m.nama AS mapel_nama, m.kkm, g.nama_guru
@@ -2142,7 +2318,6 @@ try {
                 [(int) $rombel['id']]
             );
 
-            // Jika tabel pengampu belum diisi untuk rombel ini, fallback ke daftar seluruh mata pelajaran
             if (empty($pengampuList)) {
                 $allMapels = db_select($koneksi, 'SELECT id AS mapel_id, kode, nama AS mapel_nama, kkm FROM mata_pelajaran ORDER BY kode, nama');
                 foreach ($allMapels as $am) {
@@ -2159,7 +2334,7 @@ try {
             $data = [];
             foreach ($pengampuList as $p) {
                 $mapelNama = (string) $p['mapel_nama'];
-                if (isset($data[$mapelNama])) continue; // Hindari duplikasi jika ada pengampu ganda
+                if (isset($data[$mapelNama])) continue;
 
                 $mapelId = (int) $p['mapel_id'];
                 $rows = db_select(
@@ -2185,7 +2360,6 @@ try {
                     $scores[(int) $r['siswa_id']][$r['jenis_penilaian']] = (float) $r['nilai'];
                 }
 
-                // Masukkan seluruh mapel yang diajarkan di kelas binaan ke dalam ledger (walaupun nilai belum diinput)
                 $data[$mapelNama] = [
                     'mapel_id' => $mapelId,
                     'teacher'  => $p['nama_guru'] ?? 'Belum Ditugaskan',
@@ -2197,12 +2371,7 @@ try {
             ok('Rekap wali kelas dimuat.', ['ledger' => (object) $data, 'rombel' => $rombel['nama']]);
 
         /* ======================================================
-         * SISWA — PORTAL
-         * ====================================================== */
-        /* ======================================================
          * GURU — MATERI / MODUL AJAR
-         * Hanya guru PENGAMPU (mapel + rombel) yang boleh upload/ubah/hapus.
-         * Wali kelas hanya boleh melihat modul yang berstatus Terbit.
          * ====================================================== */
         case 'get_materi':
         case 'list_materi':
@@ -2212,11 +2381,19 @@ try {
             [$rombel, $mapel] = materi_resolve($koneksi);
             if (!$rombel || !$mapel) fail('Kelas atau mata pelajaran tidak ditemukan.');
 
+            $isKepsek = is_kepsek($user);
             $isPengampu = materi_is_pengampu($koneksi, $gid, (int) $mapel['id'], (int) $rombel['id']);
             $isWali = (bool) db_select_one($koneksi, 'SELECT id FROM rombel WHERE id = ? AND wali_guru_id = ?', 'ii', [(int) $rombel['id'], $gid]);
-            if (!$isPengampu && !$isWali && !is_kepsek($user)) fail('Anda tidak berhak melihat materi kelas ini.', 403);
+            if (!$isPengampu && !$isWali && !$isKepsek) fail('Anda tidak berhak melihat materi kelas ini.', 403);
 
-            if ($isPengampu) {
+            if ($isKepsek) {
+                $rows = db_select(
+                    $koneksi,
+                    "SELECT * FROM materi_modul WHERE rombel_id = ? AND mapel_id = ? ORDER BY created_at DESC, id DESC",
+                    'ii',
+                    [(int) $rombel['id'], (int) $mapel['id']]
+                );
+            } elseif ($isPengampu) {
                 $rows = db_select(
                     $koneksi,
                     "SELECT * FROM materi_modul WHERE rombel_id = ? AND mapel_id = ? AND (guru_id = ? OR status = 'Terbit') ORDER BY created_at DESC, id DESC",
@@ -2232,8 +2409,8 @@ try {
                 );
             }
             ok('Modul dimuat.', [
-                'modules'   => array_map(static fn(array $r): array => materi_format($r, $gid), $rows),
-                'canUpload' => $isPengampu,
+                'modules'   => array_map(static fn(array $r): array => materi_format($r, $gid, $isKepsek), $rows),
+                'canUpload' => $isPengampu || $isKepsek,
             ]);
 
         case 'upload_materi':
@@ -2242,7 +2419,7 @@ try {
             $gid = (int) $guru['id'];
             [$rombel, $mapel] = materi_resolve($koneksi);
             if (!$rombel || !$mapel) fail('Kelas atau mata pelajaran tidak ditemukan.');
-            if (!materi_is_pengampu($koneksi, $gid, (int) $mapel['id'], (int) $rombel['id'])) {
+            if (!materi_is_pengampu($koneksi, $gid, (int) $mapel['id'], (int) $rombel['id']) && !is_kepsek($user)) {
                 fail('Hanya guru pengampu mapel ini di kelas ini yang dapat mengunggah modul. Wali kelas hanya dapat memantau.', 403);
             }
 
@@ -2300,18 +2477,22 @@ try {
             assert_role($user, ['guru']);
             $guru = current_guru($koneksi, $user);
             $newStatus = inp('status') === 'Terbit' ? 'Terbit' : 'Draf';
-            $affected = db_execute(
-                $koneksi,
-                'UPDATE materi_modul SET status = ? WHERE id = ? AND guru_id = ?',
-                'sii',
-                [$newStatus, inp_int('id'), (int) $guru['id']]
-            );
+            $affected = is_kepsek($user)
+                ? db_execute($koneksi, 'UPDATE materi_modul SET status = ? WHERE id = ?', 'si', [$newStatus, inp_int('id')])
+                : db_execute(
+                    $koneksi,
+                    'UPDATE materi_modul SET status = ? WHERE id = ? AND guru_id = ?',
+                    'sii',
+                    [$newStatus, inp_int('id'), (int) $guru['id']]
+                );
             ok('Status modul: ' . $newStatus . '.', ['changed' => $affected]);
 
         case 'delete_materi':
             assert_role($user, ['guru']);
             $guru = current_guru($koneksi, $user);
-            $row = db_select_one($koneksi, 'SELECT * FROM materi_modul WHERE id = ? AND guru_id = ? LIMIT 1', 'ii', [inp_int('id'), (int) $guru['id']]);
+            $row = is_kepsek($user)
+                ? db_select_one($koneksi, 'SELECT * FROM materi_modul WHERE id = ? LIMIT 1', 'i', [inp_int('id')])
+                : db_select_one($koneksi, 'SELECT * FROM materi_modul WHERE id = ? AND guru_id = ? LIMIT 1', 'ii', [inp_int('id'), (int) $guru['id']]);
             if (!$row) fail('Modul tidak ditemukan atau bukan milik Anda.', 404);
             db_execute($koneksi, 'DELETE FROM materi_modul WHERE id = ?', 'i', [(int) $row['id']]);
             $fileName = basename((string) (($row['path_file'] ?? '') ?: ($row['file_path'] ?? '')));
@@ -2333,7 +2514,6 @@ try {
             if (!$student) fail('Akun siswa belum terhubung ke data peserta didik.', 403);
             $sid = (int) $student['id'];
 
-            // Modul yang diterbitkan guru untuk rombel siswa ini
             $modulesSiswa = [];
             try {
                 foreach (db_select(
@@ -2436,7 +2616,6 @@ try {
             $rombel = get_rombel($koneksi, inp('rombel'));
             if (!$rombel) fail('Rombel tidak ditemukan.');
 
-            // Identifikasi apakah guru yang login adalah wali kelas di rombel ini (atau Kepala Sekolah)
             $isWali = db_select_one($koneksi, 'SELECT id FROM rombel WHERE id = ? AND wali_guru_id = ?', 'ii', [(int) $rombel['id'], (int) $guru['id']]);
             $isWaliRole = (bool) $isWali || is_kepsek($user);
 
@@ -2446,8 +2625,6 @@ try {
                 $mapelCurrent = db_select_one($koneksi, 'SELECT id, kode, nama, kkm FROM mata_pelajaran WHERE nama = ? OR kode = ? LIMIT 1', 'ss', [$mapelInput, $mapelInput]);
             }
 
-            // ── Presensi per mapel AKTIF (digunakan oleh TABEL 1 — berlaku untuk SEMUA role) ──
-            // Ini selalu difilter berdasarkan mapel yang sedang dipilih guru, bukan semua mapel.
             $mapelIdForAttend = $mapelCurrent ? (int) $mapelCurrent['id'] : 0;
             $presensiPerMapelMap = [];
             if ($mapelIdForAttend > 0) {
@@ -2472,10 +2649,8 @@ try {
             }
 
             if ($isWaliRole) {
-                // WALI KELAS: Muat seluruh mata pelajaran aktif untuk Buku Induk (Tabel 2)
                 $subjects = db_select($koneksi, 'SELECT id, kode, nama, kkm FROM mata_pelajaran ORDER BY id');
-                
-                // Matriks nilai: AVG per siswa per mapel (untuk crosstab Tabel 2)
+
                 $matriksNilai = [];
                 $resScores = db_select(
                     $koneksi,
@@ -2491,7 +2666,6 @@ try {
                     $matriksNilai[(int) $rs['siswa_id']][(int) $rs['mapel_id']] = (float) $rs['rerata'];
                 }
 
-                // Presensi SEMUA mapel per siswa (untuk Buku Induk — Tabel 2)
                 $presensiAllMap = [];
                 $resPresensiAll = db_select(
                     $koneksi,
@@ -2531,8 +2705,7 @@ try {
                 foreach ($students as $s) {
                     $sId = (int) $s['id'];
                     $studentScores = $matriksNilai[$sId] ?? [];
-                    
-                    // Rata-rata gabungan seluruh mapel (untuk Tabel 2)
+
                     $scoresList = array_values($studentScores);
                     $avg = count($scoresList) > 0 ? round(array_sum($scoresList) / count($scoresList), 1) : null;
                     if ($avg !== null) {
@@ -2540,7 +2713,6 @@ try {
                         $avgCount++;
                     }
 
-                    // Presensi mapel aktif (untuk Tabel 1 — konsisten dengan Guru Mapel)
                     $pMapel = $presensiPerMapelMap[$sId] ?? [
                         'total_presensi' => 0, 'hadir' => 0, 'izin' => 0, 'sakit' => 0, 'alpa' => 0
                     ];
@@ -2548,7 +2720,6 @@ try {
                     $pctMapel = $totalPMapel > 0 ? round(((int) $pMapel['hadir'] / $totalPMapel) * 100, 1) : null;
                     if ($pctMapel !== null) { $sumAtt += $pctMapel; $attCount++; }
 
-                    // Presensi semua mapel (untuk Tabel 2 — Buku Induk)
                     $pAll = $presensiAllMap[$sId] ?? [
                         'total_presensi' => 0, 'hadir' => 0, 'izin' => 0, 'sakit' => 0, 'alpa' => 0
                     ];
@@ -2563,7 +2734,6 @@ try {
                         'avg'         => $avg !== null ? $avg : '-',
                         'total_nilai' => count($scoresList),
                         'scores'      => (object) $studentScores,
-                        // Tabel 1: presensi mapel aktif saja
                         'attendance'  => [
                             'total' => $totalPMapel,
                             'hadir' => (int) $pMapel['hadir'],
@@ -2572,7 +2742,6 @@ try {
                             'alpa'  => (int) $pMapel['alpa'],
                             'pct'   => $pctMapel,
                         ],
-                        // Tabel 2: presensi semua mapel (khusus Buku Induk)
                         'ledgerAttendance' => [
                             'total' => $totalPAll,
                             'hadir' => (int) $pAll['hadir'],
@@ -2594,7 +2763,6 @@ try {
                     'mapel'         => $mapelCurrent ? $mapelCurrent['nama'] : '',
                 ]);
             } else {
-                // GURU MAPEL: Hanya muat nilai & presensi untuk mata pelajaran yang diampunya saja
                 $mapelId = $mapelCurrent ? (int) $mapelCurrent['id'] : 0;
                 $subjects = $mapelCurrent ? [$mapelCurrent] : [];
 
@@ -2692,6 +2860,9 @@ try {
     if ($koneksi->errno) {
         try { $koneksi->rollback(); } catch (Throwable $ignored) {}
     }
+    if (ob_get_level() > 0) {
+        @ob_clean();
+    }
     error_log('[API][' . $action . '] ' . $e->getMessage());
     json_response([
         'success' => false,
@@ -2699,6 +2870,9 @@ try {
     ], 500);
 } catch (Throwable $e) {
     try { $koneksi->rollback(); } catch (Throwable $ignored) {}
+    if (ob_get_level() > 0) {
+        @ob_clean();
+    }
     error_log('[API][' . $action . '] ' . $e->getMessage());
     $safeMessage = $e instanceof RuntimeException
         ? $e->getMessage()

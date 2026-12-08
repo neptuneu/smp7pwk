@@ -224,7 +224,7 @@ if (!function_exists('e')) {
           <img src="logoSMP.png" alt="Logo SMPN 7 Purwakarta" class="w-8 h-8 object-contain rounded-xl md:hidden shrink-0">
           <div class="min-w-0">
             <h2 class="text-sm sm:text-lg font-extrabold text-slate-800 truncate" id="topbar-title">Ringkasan Sistem Akademik</h2>
-            <p class="text-[11px] sm:text-xs text-slate-500 hidden sm:block truncate">Tahun Ajaran 2026/2027 · Semester Ganjil (Kurikulum Merdeka)</p>
+            <p id="topbar-period" class="text-[11px] sm:text-xs text-slate-500 hidden sm:block truncate">Tahun Ajaran 2026/2027 · Semester Ganjil (Kurikulum Merdeka)</p>
           </div>
         </div>
       </div>
@@ -233,7 +233,7 @@ if (!function_exists('e')) {
         <!-- Badge Info Semester -->
         <div class="hidden lg:flex items-center gap-2 bg-emerald-50 border border-emerald-200 text-emerald-800 px-3 py-1.5 rounded-xl text-xs font-semibold">
           <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          <span>Semester Ganjil Aktif</span>
+          <span id="period-badge-semester">Semester Ganjil Aktif</span>
         </div>
 
         <!-- Quick Switcher to Teacher / Student Portals -->
@@ -461,7 +461,7 @@ if (!function_exists('e')) {
             <div class="bg-indigo-50/70 border border-indigo-200/80 rounded-xl p-3.5 flex items-start gap-3 mt-4">
               <svg class="w-5 h-5 text-indigo-600 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
               <div class="text-[11px] leading-relaxed text-indigo-950">
-                <span class="font-bold">Periode Akademik Aktif:</span> Semester Ganjil T.A 2026/2027. Konfigurasi data induk pendidik dan peserta didik dapat dikelola secara mandiri melalui menu navigasi di sebelah kiri.
+                <span class="font-bold">Periode Akademik Aktif:</span> <span id="overview-period">Semester Ganjil T.A 2026/2027</span>. Konfigurasi data induk pendidik dan peserta didik dapat dikelola secara mandiri melalui menu navigasi di sebelah kiri.
               </div>
             </div>
           </div>
@@ -1133,10 +1133,9 @@ if (!function_exists('e')) {
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label class="block font-bold text-slate-700 mb-1">Tahun Ajaran Aktif</label>
-                  <select id="set-tahun-ajaran" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium">
-                    <option>2026/2027</option>
-                    <option>2025/2026</option>
-                  </select>
+                  <input type="text" id="set-tahun-ajaran" list="list-tahun-ajaran" inputmode="numeric" maxlength="9" placeholder="contoh: 2028/2029" value="2026/2027" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:ring-2 focus:ring-indigo-600 focus:outline-none">
+                  <datalist id="list-tahun-ajaran"></datalist>
+                  <p class="text-[10px] text-slate-500 mt-1">Ketik tahun mulai saja (mis. 2028), otomatis jadi 2028/2029.</p>
                 </div>
                 <div>
                   <label class="block font-bold text-slate-700 mb-1">Semester Aktif</label>
@@ -1160,6 +1159,31 @@ if (!function_exists('e')) {
                 <svg class="w-4 h-4 text-amber-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
                 <span>Simpan Pengaturan Sekolah</span>
               </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Ganti Password Admin -->
+        <div class="bg-white rounded-2xl border border-slate-200/80 p-6 shadow-xs space-y-4">
+          <div class="border-b border-slate-100 pb-3">
+            <h3 class="text-lg font-bold text-slate-800">Ganti Password Admin</h3>
+            <p class="text-xs text-slate-500">Password baru minimal 8 karakter. Gunakan kombinasi huruf, angka, dan simbol.</p>
+          </div>
+          <form onsubmit="handleChangePassword(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs" autocomplete="off">
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">Password Saat Ini</label>
+              <input type="password" id="pw-current" autocomplete="current-password" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-600 focus:outline-none">
+            </div>
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">Password Baru</label>
+              <input type="password" id="pw-new" autocomplete="new-password" minlength="8" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-600 focus:outline-none">
+            </div>
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">Ulangi Password Baru</label>
+              <input type="password" id="pw-confirm" autocomplete="new-password" minlength="8" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-600 focus:outline-none">
+            </div>
+            <div class="sm:col-span-3 flex justify-end">
+              <button type="submit" class="px-5 py-2.5 bg-indigo-950 hover:bg-indigo-900 text-white font-bold rounded-xl shadow-sm">Simpan Password Baru</button>
             </div>
           </form>
         </div>
@@ -1518,7 +1542,7 @@ if (!function_exists('e')) {
           <div>
             <div class="flex items-center gap-2">
               <h3 class="font-extrabold text-white text-lg" id="detail-rombel-title">Pemantauan Kelas VIII A</h3>
-              <span class="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">Aktif Semester Ganjil</span>
+              <span class="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold" id="detail-period-badge">Aktif Semester Ganjil</span>
             </div>
             <p class="text-indigo-200 text-xs mt-0.5" id="detail-rombel-sub">Memuat data rombel...</p>
           </div>
@@ -1974,4 +1998,3 @@ if (!function_exists('e')) {
       </div>
     </div>
   </div>
-

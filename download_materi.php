@@ -31,7 +31,7 @@ if ($user['role'] === 'siswa') {
     $allowed = $s && (int) $s['rombel_id'] === (int) $row['rombel_id'] && $row['status'] === 'Terbit';
 } else {
     // Kepala Sekolah dapat melihat semua modul
-    if (defined('KEPSEK_USERNAME') && ($user['username'] ?? '') === KEPSEK_USERNAME) {
+    if (defined('KEPSEK_USERNAME') && strcasecmp((string) ($user['username'] ?? ''), KEPSEK_USERNAME) === 0) {
         $allowed = true;
     }
     $g = db_select_one($koneksi, 'SELECT id FROM data_guru WHERE user_id = ? LIMIT 1', 'i', [(int) $user['id']]);

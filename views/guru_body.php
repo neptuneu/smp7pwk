@@ -152,7 +152,7 @@
       <div class="flex items-center gap-2.5 sm:gap-3 text-xs">
         <div class="text-right hidden sm:block">
           <p class="font-bold text-white text-xs" id="step2-teacher-name">Memuat data guru...</p>
-          <p class="text-slate-400 text-[10px]">Guru Pengampu Aktif</p>
+          <p class="text-slate-400 text-[10px]" id="step2-teacher-role-label">Guru Pengampu Aktif</p>
         </div>
       </div>
     </div>
@@ -182,7 +182,7 @@
             1. Mata Pelajaran yang Diajarkan
           </label>
           <div class="relative">
-            <select id="select-subject-dropdown" class="w-full bg-slate-50 border-2 border-slate-200 hover:border-indigo-500 focus:border-indigo-600 rounded-xl px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-slate-800 focus:ring-0 focus:outline-none transition-all appearance-none cursor-pointer"><option value="">Memuat mata pelajaran...</option></select>
+            <select id="select-subject-dropdown" onchange="handleSubjectChange()" class="w-full bg-slate-50 border-2 border-slate-200 hover:border-indigo-500 focus:border-indigo-600 rounded-xl px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-slate-800 focus:ring-0 focus:outline-none transition-all appearance-none cursor-pointer"><option value="">Memuat mata pelajaran...</option></select>
             <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-4 text-slate-500">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
             </div>
@@ -615,10 +615,10 @@
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <div class="flex items-center gap-2">
-                    <span class="text-[10px] bg-amber-400 text-indigo-950 font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">Mode Wali Kelas</span>
+                    <span id="wali-pov-badge" class="text-[10px] bg-amber-400 text-indigo-950 font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">Mode Wali Kelas</span>
                     <h3 class="font-extrabold text-sm text-white" id="wali-pov-class-title">Pemantauan Seluruh Mapel Kelas VIII A</h3>
                   </div>
-                  <p class="text-[11px] text-indigo-200 mt-0.5">Sebagai Wali Kelas, Anda dapat melihat seluruh nilai mata pelajaran yang diinput oleh masing-masing guru pengampu.</p>
+                  <p id="wali-pov-desc" class="text-[11px] text-indigo-200 mt-0.5">Sebagai Wali Kelas, Anda dapat melihat seluruh nilai mata pelajaran yang diinput oleh masing-masing guru pengampu.</p>
                 </div>
 
                 <div class="flex items-center gap-2.5 bg-white/10 backdrop-blur-xs p-2 rounded-xl border border-white/10">

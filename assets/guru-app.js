@@ -15,6 +15,7 @@
 
   const G = {
     teacher: {},
+    isKepsek: false,
     assignments: [],
     allowedClasses: [],
     allowedSubjects: [],
@@ -160,19 +161,21 @@
     try {
       const data = await api('guru_bootstrap');
       G.teacher = data.teacher || {};
+      G.isKepsek = !!data.isKepsek;
       G.assignments = data.assignments || [];
       G.allowedClasses = data.allowedClasses || [];
       G.allowedSubjects = data.allowedSubjects || [];
       G.waliRombel = data.waliRombel || null;
       G.allMapel = data.allMapel || [];
       G.stats = data.stats || {};
-      G.currentTeacherRole = 'guru_mapel';
+      G.currentTeacherRole = G.isKepsek ? 'wali_kelas' : 'guru_mapel';
 
       applyTeacherIdentity();
       populateSubjectDropdown();
       setupRoleButtons();
       selectTeacherRole(G.currentTeacherRole, true);
       chooseDefaultGrade();
+      renderGradeButtons();
       renderRombelButtons();
       showScreen('screen-select-class');
     } catch (err) {
@@ -184,11 +187,13 @@
   function applyTeacherIdentity() {
     const t = G.teacher;
     const name = t.name || CFG.userName || 'Guru';
-    const nipText = 'username ' + (t.nip || '-');
+    const nipText = G.isKepsek ? 'Kepala Sekolah · Akses Penuh' : ('username ' + (t.nip || '-'));
     ['step2-teacher-name', 'header-teacher-name', 'mob-drawer-teacher-name'].forEach(function (id) {
       const el = document.getElementById(id);
       if (el) el.innerText = name;
     });
+    const step2Role = document.getElementById('step2-teacher-role-label');
+    if (step2Role) step2Role.innerText = G.isKepsek ? 'Kepala Sekolah · Akses Penuh' : 'Guru Pengampu Aktif';
     const nip = document.getElementById('header-teacher-role');
     if (nip) nip.innerText = nipText;
     const nipDrawer = document.getElementById('mob-drawer-teacher-nip');
@@ -203,7 +208,10 @@
     const statusEl = document.getElementById('step2-auto-status');
     const badgeWalas = document.getElementById('badge-walas-status');
     if (statusEl) {
-      if (G.waliRombel) {
+      if (G.isKepsek) {
+        statusEl.innerText = name + ' · Kepala Sekolah (Akses Penuh)';
+        if (badgeWalas) badgeWalas.classList.remove('hidden');
+      } else if (G.waliRombel) {
         statusEl.innerText = name + ' · ' + (G.waliRombel.name ? 'Wali Kelas ' + G.waliRombel.name : 'Wali Kelas');
         if (badgeWalas) badgeWalas.classList.remove('hidden');
       } else {
@@ -211,6 +219,54 @@
         if (badgeWalas) badgeWalas.classList.add('hidden');
       }
     }
+  }
+
+  function getSelectedSubject() {
+    const select = document.getElementById('select-subject-dropdown');
+    return select && select.value ? select.value : '';
+  }
+
+  function getAllowedClassesForSubject(subjectName) {
+    if (G.isKepsek) {
+      return G.allowedClasses.slice();
+    }
+    const codes = [];
+    const seen = new Set();
+    G.assignments.forEach(function (a) {
+      if (!subjectName || a.mapel === subjectName) {
+        const c = classCode(a.rombel);
+        if (c && !seen.has(c)) {
+          seen.add(c);
+          codes.push(c);
+        }
+      }
+    });
+    // Jika wali kelas tidak mengampu mapel apa pun di rombel binaannya,
+    // tetap izinkan membuka rombel binaannya untuk akses Buku Induk/rekap.
+    if (G.waliRombel && G.waliRombel.code) {
+      const teachesInWali = G.assignments.some(function (a) {
+        return classCode(a.rombel) === G.waliRombel.code;
+      });
+      if (!teachesInWali && !seen.has(G.waliRombel.code)) {
+        seen.add(G.waliRombel.code);
+        codes.push(G.waliRombel.code);
+      }
+    }
+    return codes;
+  }
+
+  function handleSubjectChange() {
+    const subjectName = getSelectedSubject();
+    const allowed = getAllowedClassesForSubject(subjectName);
+    const currentCode = G.selectedGradeLevel + G.selectedRombelLetter;
+    if (allowed.length && allowed.indexOf(currentCode) === -1) {
+      const target = (G.waliRombel && allowed.indexOf(G.waliRombel.code) !== -1) ? G.waliRombel.code : allowed[0];
+      G.selectedGradeLevel = Number(target.charAt(0)) || G.selectedGradeLevel;
+      G.selectedRombelLetter = target.charAt(1) || G.selectedRombelLetter;
+    }
+    renderGradeButtons();
+    renderRombelButtons();
+    updateClassSelectionPreview();
   }
 
   function populateSubjectDropdown() {
@@ -231,7 +287,7 @@
   function setupRoleButtons() {
     const btnWali = document.getElementById('btn-role-wali-kelas');
     if (!btnWali) return;
-    if (!G.waliRombel) {
+    if (!G.waliRombel && !G.isKepsek) {
       btnWali.classList.add('opacity-50', 'cursor-not-allowed');
       btnWali.setAttribute('title', 'Anda tidak tercatat sebagai wali kelas.');
       const p = btnWali.querySelector('p');
@@ -239,12 +295,14 @@
     } else {
       btnWali.classList.remove('opacity-50', 'cursor-not-allowed');
       const p = btnWali.querySelector('p');
-      if (p) p.innerText = 'Kelas binaan: ' + G.waliRombel.name + '. Pantau seluruh mata pelajaran.';
+      if (p) p.innerText = G.isKepsek
+        ? 'Akses penuh Kepala Sekolah untuk memantau dan mengelola seluruh kelas.'
+        : ('Kelas binaan: ' + G.waliRombel.name + '. Pantau seluruh mata pelajaran.');
     }
   }
 
   function selectTeacherRole(role, silent) {
-    if (role === 'wali_kelas' && !G.waliRombel) {
+    if (role === 'wali_kelas' && !G.waliRombel && !G.isKepsek) {
       if (!silent) showToast('Akses Ditolak', 'Anda tidak tercatat sebagai wali kelas.');
       role = 'guru_mapel';
     }
@@ -260,12 +318,16 @@
     if (btnWali) btnWali.className = role === 'wali_kelas' ? 'p-3.5 sm:p-4 rounded-2xl border-2 border-indigo-600 bg-indigo-50/70 text-left' : 'p-3.5 sm:p-4 rounded-2xl border-2 border-slate-200 text-left';
 
     chooseDefaultGrade();
+    renderGradeButtons();
     renderRombelButtons();
     updateClassSelectionPreview();
   }
 
   function chooseDefaultGrade() {
-    let codes = G.waliRombel ? [G.waliRombel.code] : G.allowedClasses.slice();
+    let codes = getAllowedClassesForSubject(getSelectedSubject());
+    if (G.waliRombel && codes.indexOf(G.waliRombel.code) !== -1) {
+      codes = [G.waliRombel.code].concat(codes);
+    }
     if (!codes.length) codes = ['8A'];
     const first = codes[0];
     G.selectedGradeLevel = Number(first.charAt(0)) || 8;
@@ -284,10 +346,30 @@
     const containerNote = document.getElementById('container-wali-note');
     const selectSubject = document.getElementById('select-subject-dropdown');
     const subjectName = selectSubject && selectSubject.value ? selectSubject.value : (G.allowedSubjects[0] || 'Mata Pelajaran');
+    const allowedForSubject = getAllowedClassesForSubject(subjectName);
+    const isClassAllowed = allowedForSubject.indexOf(code) !== -1;
 
     if (containerNote) {
       containerNote.classList.remove('hidden');
-      if (isWali) {
+      if (G.isKepsek) {
+        containerNote.className = 'bg-amber-50 border-2 border-amber-300 rounded-2xl p-3.5 sm:p-4 text-xs text-amber-950 flex items-start gap-3 shadow-xs';
+        containerNote.innerHTML = '<span class="text-xl flex-shrink-0">👑</span>' +
+          '<div>' +
+            '<p class="font-bold text-xs sm:text-sm text-indigo-950">Akses Penuh Kepala Sekolah (' + esc(currentClassName) + ')</p>' +
+            '<p class="text-slate-600 text-[11px] mt-0.5 leading-relaxed">' +
+              'Anda masuk sebagai <strong>Kepala Sekolah</strong> dengan akses penuh pada mata pelajaran <strong>' + esc(subjectName) + '</strong>, Buku Induk, Ledger Rapor, Presensi, Jurnal, dan Modul di seluruh kelas.' +
+            '</p>' +
+          '</div>';
+      } else if (!isClassAllowed) {
+        containerNote.className = 'bg-rose-50 border-2 border-rose-200 rounded-2xl p-3.5 sm:p-4 text-xs text-rose-950 flex items-start gap-3 shadow-xs';
+        containerNote.innerHTML = '<span class="text-xl flex-shrink-0">🚫</span>' +
+          '<div>' +
+            '<p class="font-bold text-xs sm:text-sm text-rose-900">Kelas Tidak Sesuai Penugasan Mapel</p>' +
+            '<p class="text-rose-700 text-[11px] mt-0.5 leading-relaxed">' +
+              'Mata pelajaran <strong>' + esc(subjectName) + '</strong> tidak Anda ampu di kelas <strong>' + esc(currentClassName) + '</strong>. Pilih tingkat dan rombel yang tersedia.' +
+            '</p>' +
+          '</div>';
+      } else if (isWali) {
         containerNote.className = 'bg-amber-50 border-2 border-amber-300 rounded-2xl p-3.5 sm:p-4 text-xs text-amber-950 flex items-start gap-3 shadow-xs';
         containerNote.innerHTML = '<span class="text-xl flex-shrink-0">🎓</span>' +
           '<div>' +
@@ -309,23 +391,53 @@
     }
   }
 
-  function selectGradeLevel(level) {
-    G.selectedGradeLevel = Number(level);
-    const inGrade = G.allowedClasses.filter(function (c) { return Number(c.charAt(0)) === G.selectedGradeLevel; });
-    if (inGrade.length && !inGrade.some(function (c) { return c.charAt(1) === G.selectedRombelLetter; })) {
-      G.selectedRombelLetter = inGrade[0].charAt(1);
-    }
+  function renderGradeButtons() {
+    const allowedForSubject = getAllowedClassesForSubject(getSelectedSubject());
     for (let l = 7; l <= 9; l++) {
       const btn = document.getElementById('btn-grade-' + l);
       if (!btn) continue;
-      if (l === G.selectedGradeLevel) {
+      const countInGrade = allowedForSubject.filter(function (c) { return Number(c.charAt(0)) === l; }).length;
+      const available = G.isKepsek || countInGrade > 0;
+      btn.disabled = !available;
+      const spans = btn.querySelectorAll('span');
+      const subSpan = spans.length > 1 ? spans[1] : null;
+      if (!available) {
+        btn.className = 'py-2.5 sm:py-3 px-2 sm:px-4 rounded-2xl border-2 border-slate-100 bg-slate-100 text-slate-300 font-extrabold text-xs sm:text-sm transition-all text-center cursor-not-allowed';
+        if (subSpan) {
+          subSpan.className = 'text-[10px] font-medium text-slate-400';
+          subSpan.innerText = 'Tidak diampu';
+        }
+      } else if (l === G.selectedGradeLevel) {
         btn.className = 'py-2.5 sm:py-3 px-2 sm:px-4 rounded-2xl border-2 border-indigo-600 bg-indigo-50/70 text-indigo-950 font-extrabold text-xs sm:text-sm transition-all text-center shadow-sm';
+        if (subSpan) {
+          subSpan.className = 'text-[10px] font-medium text-indigo-600';
+          subSpan.innerText = countInGrade + ' rombel';
+        }
       } else {
         btn.className = 'py-2.5 sm:py-3 px-2 sm:px-4 rounded-2xl border-2 border-slate-200 text-slate-700 hover:border-indigo-400 font-extrabold text-xs sm:text-sm transition-all text-center';
+        if (subSpan) {
+          subSpan.className = 'text-[10px] font-medium text-slate-400';
+          subSpan.innerText = countInGrade + ' rombel';
+        }
       }
     }
     const labelGrade = document.getElementById('label-rombel-grade');
     if (labelGrade) labelGrade.innerText = 'Rombel Kelas ' + G.selectedGradeLevel;
+  }
+
+  function selectGradeLevel(level) {
+    const targetLevel = Number(level);
+    const allowedForSubject = getAllowedClassesForSubject(getSelectedSubject());
+    const inGrade = allowedForSubject.filter(function (c) { return Number(c.charAt(0)) === targetLevel; });
+    if (!G.isKepsek && !inGrade.length) {
+      showToast('Kelas Tidak Sesuai', 'Mata pelajaran "' + getSelectedSubject() + '" tidak diajarkan di Kelas ' + targetLevel + '.');
+      return;
+    }
+    G.selectedGradeLevel = targetLevel;
+    if (inGrade.length && !inGrade.some(function (c) { return c.charAt(1) === G.selectedRombelLetter; })) {
+      G.selectedRombelLetter = inGrade[0].charAt(1);
+    }
+    renderGradeButtons();
     renderRombelButtons();
     updateClassSelectionPreview();
   }
@@ -334,22 +446,29 @@
     const container = document.getElementById('rombel-selector-container');
     if (!container) return;
     const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'];
-    const allowedSet = new Set(G.allowedClasses);
+    const subjectName = getSelectedSubject();
+    const allowedSet = new Set(getAllowedClassesForSubject(subjectName));
     container.innerHTML = letters.map(function (letter) {
       const code = G.selectedGradeLevel + letter;
       const allowed = allowedSet.has(code);
-      const active = letter === G.selectedRombelLetter;
+      const active = allowed && letter === G.selectedRombelLetter;
       let cls = 'py-2.5 rounded-xl font-bold text-xs transition-all border-2 ';
       if (!allowed) cls += 'bg-slate-100 text-slate-300 border-slate-100 cursor-not-allowed';
       else if (active) cls += 'bg-indigo-950 text-amber-300 border-indigo-950 shadow-sm';
       else cls += 'bg-white text-slate-700 border-slate-200 hover:border-indigo-400';
       return '<button type="button" ' + (allowed ? 'onclick="selectRombel(\'' + letter + '\')"' : 'disabled') +
-        ' class="' + cls + '" title="' + (allowed ? 'Buka kelas ' + esc(rombelName(G.selectedGradeLevel, letter)) : 'Tidak ada penugasan di kelas ini') + '">' +
+        ' class="' + cls + '" title="' + (allowed ? 'Buka kelas ' + esc(rombelName(G.selectedGradeLevel, letter)) : 'Mapel "' + esc(subjectName) + '" tidak diampu di kelas ' + esc(rombelName(G.selectedGradeLevel, letter))) + '">' +
         letter + '</button>';
     }).join('');
   }
 
   function selectRombel(letter) {
+    const code = G.selectedGradeLevel + letter;
+    const subjectName = getSelectedSubject();
+    if (!G.isKepsek && getAllowedClassesForSubject(subjectName).indexOf(code) === -1) {
+      showToast('Kelas Tidak Sesuai', 'Mata pelajaran "' + subjectName + '" tidak Anda ampu di kelas ' + rombelName(G.selectedGradeLevel, letter) + '.');
+      return;
+    }
     G.selectedRombelLetter = letter;
     renderRombelButtons();
     updateClassSelectionPreview();
@@ -378,6 +497,9 @@
 
   function goBack() {
     closeAllModals();
+    renderGradeButtons();
+    renderRombelButtons();
+    updateClassSelectionPreview();
     showScreen('screen-select-class');
   }
 
@@ -389,21 +511,16 @@
 
   async function confirmWorkspaceAndProceed() {
     const code = G.selectedGradeLevel + G.selectedRombelLetter;
-    if (G.allowedClasses.indexOf(code) === -1) {
-      showToast('Kelas Tidak Tersedia', 'Anda tidak memiliki penugasan mengajar di kelas ' + rombelName(G.selectedGradeLevel, G.selectedRombelLetter) + '.');
-      return;
-    }
-
     G.activeClass = rombelName(G.selectedGradeLevel, G.selectedRombelLetter);
     const select = document.getElementById('select-subject-dropdown');
 
     // IDENTIFIKASI DINAMIS OTOMATIS:
-    // HANYA menjadi wali_kelas jika kelas yang dipilih SAMA DENGAN kelas binaannya
+    // Kepala Sekolah mendapat akses penuh wali kelas + edit; guru lain menjadi wali_kelas hanya di kelas binaannya.
     const isWaliDiKelasIni = G.waliRombel && (
       G.waliRombel.code === code || 
       (G.waliRombel.name && G.waliRombel.name.trim().toLowerCase() === G.activeClass.trim().toLowerCase())
     );
-    G.currentTeacherRole = isWaliDiKelasIni ? 'wali_kelas' : 'guru_mapel';
+    G.currentTeacherRole = (G.isKepsek || isWaliDiKelasIni) ? 'wali_kelas' : 'guru_mapel';
 
     G.activeSubject = select && select.value ? select.value : '';
     if (!G.activeSubject && G.currentTeacherRole === 'wali_kelas') {
@@ -413,6 +530,12 @@
 
     if (!G.activeSubject) {
       showToast('Mapel Belum Dipilih', 'Pilih mata pelajaran terlebih dahulu.');
+      return;
+    }
+
+    const allowedForSubject = getAllowedClassesForSubject(G.activeSubject);
+    if (!G.isKepsek && allowedForSubject.indexOf(code) === -1) {
+      showToast('Mapel & Kelas Tidak Sesuai', 'Mata pelajaran "' + G.activeSubject + '" tidak Anda ampu di kelas ' + G.activeClass + '.');
       return;
     }
 
@@ -435,10 +558,10 @@
       G.kkm = Number(data.kkm) || 75;
 
       const assignment = G.assignments.find(function (a) { return a.rombel === G.activeClass && a.mapel === G.activeSubject; });
-      G.canEdit = !!assignment;
+      G.canEdit = G.isKepsek || !!data.canEdit || !!assignment;
 
       renderWorkspace();
-      if (G.currentTeacherRole === 'wali_kelas' && G.waliRombel) {
+      if (G.currentTeacherRole === 'wali_kelas' && (G.waliRombel || G.isKepsek)) {
         await loadWaliData();
       }
     } catch (err) {
@@ -494,6 +617,12 @@
     if (walasBanner) walasBanner.classList.toggle('hidden', G.canEdit);
     const waliBar = document.getElementById('wali-pov-control-bar');
     if (waliBar) waliBar.classList.toggle('hidden', G.currentTeacherRole !== 'wali_kelas');
+    const waliBadge = document.getElementById('wali-pov-badge');
+    if (waliBadge) waliBadge.innerText = G.isKepsek ? 'Mode Kepala Sekolah' : 'Mode Wali Kelas';
+    const waliDesc = document.getElementById('wali-pov-desc');
+    if (waliDesc) waliDesc.innerText = G.isKepsek
+      ? 'Sebagai Kepala Sekolah, Anda memiliki akses penuh untuk memantau, menginput, dan mengelola seluruh mata pelajaran di kelas ini.'
+      : 'Sebagai Wali Kelas, Anda dapat melihat seluruh nilai mata pelajaran yang diinput oleh masing-masing guru pengampu.';
     const waliTitle = document.getElementById('wali-pov-class-title');
     if (waliTitle) waliTitle.innerText = 'Pemantauan Seluruh Mapel ' + classLabel;
 
@@ -1603,6 +1732,7 @@
    * ============================================================ */
   Object.assign(window, {
     selectTeacherRole: selectTeacherRole,
+    handleSubjectChange: handleSubjectChange,
     selectGradeLevel: selectGradeLevel,
     selectRombel: selectRombel,
     confirmWorkspaceAndProceed: confirmWorkspaceAndProceed,
